@@ -7,7 +7,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .core.cable_store import CableGaugeError
 from .pipeline import CableQueryPipeline
@@ -27,6 +27,10 @@ ROUTE_DIRECTORY: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/cable/journal/traces", "module": "cable_trace_journal", "summary": "List hash-chained WAL trace records"},
     {"method": "POST", "path": "/api/v1/cable/journal/verify", "module": "cable_trace_journal", "summary": "Verify hash chain and cache lineage"},
     {"method": "POST", "path": "/api/v1/cable/query/rewrite", "module": "pipeline", "summary": "Execute full M1..M7 query rewrite and ranking"},
+    {"method": "POST", "path": "/api/v1/cable/batch/open", "module": "batch_procurement", "summary": "Open a batch order and adjudicate edition cutover boundary"},
+    {"method": "POST", "path": "/api/v1/cable/batch/process", "module": "batch_procurement", "summary": "Process or resume a batch order under pinned editions"},
+    {"method": "GET", "path": "/api/v1/cable/batch/audit", "module": "batch_procurement", "summary": "Read back whole-order editions, cutover, and block vouchers"},
+    {"method": "GET", "path": "/api/v1/cable/batch/orders", "module": "batch_procurement", "summary": "List batch procurement orders"},
 )
 
 
@@ -103,6 +107,22 @@ class CableRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/v1/cable/journal/traces":
                     traces = pipe.journal.list_traces()
                     self._send_json(200, {"traces": [t.to_dict() for t in traces]})
+                    return
+                if path == "/api/v1/cable/batch/orders":
+                    self._send_json(200, {"orders": pipe.list_procurement_batches()})
+                    return
+                if path == "/api/v1/cable/batch/audit":
+                    query = urlparse(self.path).query
+                    params = dict(qc.split("=", 1) for qc in query.split("&") if "=" in qc)
+                    batch_id = unquote(params.get("batch_id", ""))
+                    if not batch_id:
+                        self._send_json(
+                            400,
+                            {"error_code": "BAD_REQUEST", "message": "batch_id query parameter is required"},
+                        )
+                        return
+                    report = pipe.audit_procurement_batch(batch_id)
+                    self._send_json(200, report)
                     return
                 self._send_json(404, {"error_code": "NOT_FOUND", "message": f"Unknown route: {path}"})
         except CableGaugeError as exc:
@@ -197,6 +217,19 @@ class CableRequestHandler(BaseHTTPRequestHandler):
                         query_id=body.get("query_id"),
                     )
                     self._send_json(200, res)
+                    return
+                if path == "/api/v1/cable/batch/open":
+                    order = pipe.open_procurement_batch(
+                        items=list(body.get("items", [])),
+                        policy=str(body.get("policy", "PIN_EDITION")),
+                        batch_id=body.get("batch_id"),
+                        pinned_edition_id=body.get("pinned_edition_id"),
+                    )
+                    self._send_json(200, order)
+                    return
+                if path == "/api/v1/cable/batch/process":
+                    order = pipe.process_procurement_batch(str(body["batch_id"]))
+                    self._send_json(200, order)
                     return
                 self._send_json(404, {"error_code": "NOT_FOUND", "message": f"Unknown route: {path}"})
         except CableGaugeError as exc:

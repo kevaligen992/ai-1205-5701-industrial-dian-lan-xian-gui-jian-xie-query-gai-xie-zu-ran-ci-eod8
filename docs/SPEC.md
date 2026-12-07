@@ -11,6 +11,7 @@
 | M5 `ampacity_match_scorer` | `query_cores`, `required_ampacity_a`, `RewriteTree`, `GateEvaluationResult`, `candidates: Sequence[SkuCandidate]` | `AmpacityScoreResult`（`logsumexp`, `ranked_matches: tuple[ScoredSkuMatch]`） | `stable_logsumexp_and_probs` 对任意有限 Logits（含 `[-500, +500]`）无 `NaN/Inf` |
 | M6 `cable_dict_deploy` | `edition_id`, `expected_version: int`, `effective_from`, `effective_to`, `rules` | `DeployTransitionReceipt`（`action`, `edition`, `propagated_modules`, `journal_trace_id`） | WAL `BEGIN IMMEDIATE` 校验 `expected_version`，并检查半开区间 `[effective_from, effective_to)` 冲突 |
 | M7 `cable_trace_journal` | `trace_id`, `event_type`, `edition_id`, `config_hash`, `upstream_digest`, `summary` | `TraceRecord` / `LineageVerificationReport` | `entry_hash = SHA256(seq_no \| trace_id \| event_type \| cache_fingerprint \| prev_entry_hash \| summary_json)` |
+| M8 `batch_procurement` | `items: Sequence[BatchItem]`, `policy in {PIN_EDITION, CUTOVER_EDITION}`, `pinned_edition_id?` | `BatchOrder` / `BatchAuditReport`（`pinned_edition`, `cutover: CutoverDecision`, `item_edition_routing`, `all_vouchers`） | 单笔采买整单只绑定一个版次（M3 改写与 M4 门控同版）；切版边界由系统按 `(effective_from, ledger_version)` 确定性裁定且只落在条目之间；拦截凭证 `voucher_no` 全局唯一，重试幂等不重复签发 |
 
 ## 2. 核心数学公式与数值容限
 
@@ -30,6 +31,9 @@
    - LogSumExp 误差 $|\text{LSE} - \text{LSE}^{\text{oracle}}| < 10^{-6}$
 5. **多路尺度不变融合（M5）**：
    $$\text{RRF}(d) = \frac{1}{k + r_{\text{BM25}}(d)} + \frac{1}{k + r_{\text{cal}}(d)}, \quad k = 60$$
+6. **批量采买切版边界确定性裁定（M8）**：`CUTOVER_EDITION` 策略下，目标版次取版次全序键 `(effective_from, ledger_version)` 中严格新于钉住版次的最大者；切版条目下标
+   $$b = 1 + \bigl(v_{\text{pinned}} \bmod \max(1, N - 1)\bigr), \quad 1 \le b < N$$
+   其中 $N$ 为条目数、$v_{\text{pinned}}$ 为钉住版次的 `ledger_version`。下标 $< b$ 的条目沿用旧版，$\ge b$ 的条目整体采用新版（旧改写与新门控不得在同一条目混用）；`PIN_EDITION` 策略恒有 $b = \varnothing$。
 
 ## 3. 退化样本原因码与错误码表
 
@@ -43,3 +47,7 @@
 | `EDITION_WINDOW_OVERLAP` | 409 | M6 | 半开区间 `[effective_from, effective_to)` 与现行有效版本重叠 |
 | `OPTIMISTIC_LOCK_CONFLICT` | 409 | M6 | 提交的 `expected_version` 与 WAL 账本当前版本不一致 |
 | `CACHE_SIGNATURE_STALE` | 412 | M3 / M7 | 下游缓存指纹 `(code_version, edition_id, config_hash, upstream_digest)` 与当前生效配置不符 |
+| `BATCH_ORDER_NOT_FOUND` | 404 | M8 | 审计回读或恢复时指定的批量采买单号不存在 |
+| `BATCH_ORDER_STATE_INVALID` | 409 | M8 | 批量采买单状态不允许该操作（如对失败单继续推进、重复开单） |
+| `BATCH_POLICY_INVALID` | 422 | M8 | 切版策略不在 `{PIN_EDITION, CUTOVER_EDITION}` 或空批量/钉住版次不在账本 |
+| `BLOCK_VOUCHER_DUPLICATE` | 409 | M8 | 同一拦截单凭证并发重复签发，唯一约束拦截并回退 |

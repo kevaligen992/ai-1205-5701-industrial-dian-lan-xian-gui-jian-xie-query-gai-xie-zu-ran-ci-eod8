@@ -143,6 +143,74 @@ class TestCableTraceJournal(unittest.TestCase):
         self.assertTrue(report.valid)
         self.assertEqual(report.total_records, 0)
 
+    def test_authorized_pinned_binding_is_not_misjudged_as_stale_drift(self) -> None:
+        """After a new edition deploys, an authorized pinned-order query stays clean."""
+        d1, _ = self.journal.build_fingerprint(
+            edition_id="ed-v1", config_hash="hash-aaa", upstream_payload={"k": 1}
+        )
+        d2, _ = self.journal.build_fingerprint(
+            edition_id="ed-v2", config_hash="hash-bbb", upstream_payload={"k": 2}
+        )
+        self.journal.record_event(
+            trace_id="T-DEPLOY-V1",
+            event_type="DICT_DEPLOY",
+            edition_id="ed-v1",
+            config_hash="hash-aaa",
+            upstream_digest=d1,
+            summary={},
+        )
+        self.journal.record_event(
+            trace_id="T-DEPLOY-V2",
+            event_type="DICT_DEPLOY",
+            edition_id="ed-v2",
+            config_hash="hash-bbb",
+            upstream_digest=d2,
+            summary={},
+        )
+        # A pinned batch item and an unbound query both keep reading v1 after v2 is active.
+        self.journal.record_event(
+            trace_id="T-PINNED-ITEM",
+            event_type="BATCH_ITEM_REWRITE",
+            edition_id="ed-v1",
+            config_hash="hash-aaa",
+            upstream_digest=d1,
+            summary={"batch_id": "B1"},
+        )
+        self.journal.record_event(
+            trace_id="T-UNBOUND-STALE",
+            event_type="QUERY_REWRITE",
+            edition_id="ed-v1",
+            config_hash="hash-aaa",
+            upstream_digest=d1,
+            summary={"query": "stale"},
+        )
+        # Without authorization, both traces look stale against the new active edition.
+        unguarded = self.journal.verify_lineage()
+        self.assertTrue(
+            any("T-PINNED-ITEM" in w for w in unguarded.stale_cache_warnings)
+        )
+        self.assertTrue(
+            any("T-UNBOUND-STALE" in w for w in unguarded.stale_cache_warnings)
+        )
+        # With the adjudicated binding authorized, the legitimate pinned read is not drift;
+        # the unrelated unbound stale query must still be flagged.
+        guarded = self.journal.verify_lineage(
+            authorized_bindings={"T-PINNED-ITEM": "ed-v1:hash-aaa"}
+        )
+        self.assertFalse(
+            any("T-PINNED-ITEM" in w for w in guarded.stale_cache_warnings)
+        )
+        self.assertTrue(
+            any("T-UNBOUND-STALE" in w for w in guarded.stale_cache_warnings)
+        )
+        # ...but an authorized trace that actually deviates from its binding is still caught.
+        mismatched = self.journal.verify_lineage(
+            authorized_bindings={"T-PINNED-ITEM": "ed-v2:hash-bbb"}
+        )
+        self.assertTrue(
+            any("T-PINNED-ITEM" in w for w in mismatched.stale_cache_warnings)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

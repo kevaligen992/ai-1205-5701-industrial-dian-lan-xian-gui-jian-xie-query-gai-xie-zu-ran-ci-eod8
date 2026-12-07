@@ -12,6 +12,7 @@
 - **低阻燃错代拦截与校准 OOD 拒识门 (`sheath_block_gate`)**：基于温度缩放校准降低 ECE、结合自由能与特征距离拒识分布外查询，并对阻燃等级/耐火时长/低烟无卤/铠装降级代用签发 `DowngradeBlockSlip` 拦截单。
 - **载流量匹配校准与在线 Softmax 排序 (`ampacity_match_scorer`)**：对批准候选执行热载流量比值校准、尺度不变 RRF 多路融合与在线 max-shifted LogSumExp/Softmax 排序（相对 50 位 Decimal 参考基线误差 $<10^{-6}$）。
 - **WAL 乐观锁词典换版与跨模块缓存传播 (`cable_dict_deploy` & `cable_trace_journal`)**：以 SQLite WAL `BEGIN IMMEDIATE` 与半开区间 `[effective_from, effective_to)` 校验发布/回滚词典版本，自动清理下游改写/校准/评分缓存并写入哈希链式审计日志。
+- **批量采买并发换版治理 (`batch_procurement`)**：整单钉住开单版次（`PIN_EDITION`）或由系统按 `(effective_from, ledger_version)` 确定性裁定切版条目边界（`CUTOVER_EDITION`），保证单笔采买不混用旧改写与新门控；支持中断续跑且合法查询不误判漂移；拦截单凭证全局唯一、重试幂等不重复签发，并可按单号审计回读整单版次与拦截去向。
 
 ## 目录结构
 
@@ -23,6 +24,7 @@
 - `src/cable_gauge_query/ampacity_match_scorer/`：M5 载流量校准与稳定 Softmax 排序
 - `src/cable_gauge_query/cable_dict_deploy/`：M6 词典换版账本、半开窗口与乐观锁
 - `src/cable_gauge_query/cable_trace_journal/`：M7 哈希链审计日志与缓存指纹核验
+- `src/cable_gauge_query/batch_procurement/`：M8 批量采买单版次钉住/切版裁定、断点续跑、拦截凭证与审计回读
 - `src/cable_gauge_query/pipeline.py`、`cli.py`、`server.py`：端到端编排、CLI 子命令与标准库 HTTP API
 
 ## 快速运行
@@ -38,6 +40,19 @@ PYTHONPATH=src python3 -m cable_gauge_query.cli degraded
 # 改写单条查询
 PYTHONPATH=src python3 -m cable_gauge_query.cli rewrite --query "3xAWG2/0+2xAWG2 NH YJV22 铠装" --ampacity 210
 
+# 批量采买并发换版治理演示（钉住/切版/断点续跑/凭证幂等）
+PYTHONPATH=src python3 -m cable_gauge_query.cli batch-demo
+
+# 用 JSON 订单文件开单、处理并审计回读（policy: PIN_EDITION 或 CUTOVER_EDITION）
+PYTHONPATH=src python3 -m cable_gauge_query.cli batch --input sample_data/batch_procurement_order.json
+
 # 启动 HTTP API（默认监听 8000，Docker Compose 映射 18601:8000）
 PYTHONPATH=src python3 -m cable_gauge_query.server --host 0.0.0.0 --port 8000
 ```
+
+批量采买 HTTP 接口：
+
+- `POST /api/v1/cable/batch/open`：开单并由系统裁定切版边界，请求体 `{"batch_id"?,"policy","pinned_edition_id"?,"items":[...]}`
+- `POST /api/v1/cable/batch/process`：处理或断点续跑，请求体 `{"batch_id"}`
+- `GET /api/v1/cable/batch/audit?batch_id=...`：回读整单版次、切版边界、每条目版次路由与全部拦截凭证
+- `GET /api/v1/cable/batch/orders`：列出全部批量采买单

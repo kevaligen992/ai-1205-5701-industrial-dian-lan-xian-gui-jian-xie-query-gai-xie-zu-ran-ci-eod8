@@ -15,6 +15,7 @@
 | 载流量匹配排序器 (`ampacity_match_scorer`) | 校准载流量裕度、RRF 多路融合与在线 Softmax 排序 | `src/cable_gauge_query/ampacity_match_scorer/contracts.py` `src/cable_gauge_query/ampacity_match_scorer/ampacity_calibrator.py` `src/cable_gauge_query/ampacity_match_scorer/service.py` | `tests/test_ampacity_match_scorer.py` |
 | 词典换版账本 (`cable_dict_deploy`) | 以 WAL 乐观锁与半开区间校验发布/回滚词典并传播失效 | `src/cable_gauge_query/cable_dict_deploy/contracts.py` `src/cable_gauge_query/cable_dict_deploy/edition_ledger.py` `src/cable_gauge_query/cable_dict_deploy/service.py` | `tests/test_cable_dict_deploy.py` |
 | 追踪审计日志 (`cable_trace_journal`) | 写入防篡改哈希链记录并核验上下游缓存指纹一致性 | `src/cable_gauge_query/cable_trace_journal/contracts.py` `src/cable_gauge_query/cable_trace_journal/journal_writer.py` `src/cable_gauge_query/cable_trace_journal/service.py` | `tests/test_cable_trace_journal.py` |
+| 批量采买版次治理 (`batch_procurement`) | 钉住/裁定整单版次边界、断点续跑、拦截凭证唯一签发与审计回读 | `src/cable_gauge_query/batch_procurement/contracts.py` `src/cable_gauge_query/batch_procurement/cutover.py` `src/cable_gauge_query/batch_procurement/batch_store.py` `src/cable_gauge_query/batch_procurement/service.py` | `tests/test_batch_procurement.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,7 @@
 | INV-06 | 全角数字、上标 `mm²`、组合音标与 Emoji 混排导致偏移错位：逐簇建立 NFKC 到原始字符串的 `[start, end)` 映射表，确保逐字回切吻合 | `src/cable_gauge_query/awg_gauge_lexer/gauge_scanner.py:49` | `tests/test_awg_gauge_lexer.py::TestAwgGaugeLexer::test_nfkc_fullwidth_combining_emoji_offsets` |
 | INV-07 | 重复修饰词与对抗发射得分诱导非法 BIO 标签跳转：Viterbi 解码器施加合法 BIO 转移掩码，并对邻接重复词缀降权抑制 | `src/cable_gauge_query/flame_grade_norm/flame_mapper.py:182` | `tests/test_flame_grade_norm.py::TestFlameGradeNorm::test_viterbi_blocks_illegal_bio_transitions` |
 | INV-08 | 词典换版或改写超参变更后下游仍复用陈旧缓存特征：换版同步清理 M3/M4/M5 缓存并生成四元组指纹，发现漂移抛出 `CacheStaleError` | `src/cable_gauge_query/cable_trace_journal/journal_writer.py:23` | `tests/test_cable_trace_journal.py::TestCableTraceJournal::test_cache_fingerprint_invalidates_on_config_or_edition_change` |
+| INV-09 | 并发换版下同单口径分裂：开单钉住版次，`CUTOVER_EDITION` 由系统按 `(effective_from, ledger_version)` 确定性裁定条目边界，条目内 M3/M4/M5 整体同版并做一致性防御校验 | `src/cable_gauge_query/batch_procurement/cutover.py:24` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_cutover_edition_catches_new_redline_at_system_boundary` |
+| INV-10 | 中断恢复后合法查询被误判过期漂移：批量条目授权版次绑定传入哈希链核验，未授权痕迹才判陈旧，审计按单号范围过滤 | `src/cable_gauge_query/cable_trace_journal/journal_writer.py:180` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_interrupted_order_resumes_without_stale_drift_judgement` |
+| INV-11 | 并发拦截单凭证重复：`block_vouchers` 全局 UNIQUE 约束 + UUIDv5 确定性凭证号，重试返回原凭证不重复签发 | `src/cable_gauge_query/batch_procurement/batch_store.py:196` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_concurrent_batches_each_get_distinct_voucher_credentials` |
+| INV-12 | 审计回读整单版次与拦截去向：`BatchAuditReport` 回读钉住版次、切版裁定、每条目版次路由与全部凭证 | `src/cable_gauge_query/batch_procurement/service.py:434` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_audit_readback_replays_whole_order_edition_and_interception_routing` |

@@ -10,6 +10,7 @@ from typing import Any, Sequence
 from .ampacity_match_scorer.contracts import SkuCandidate
 from .ampacity_match_scorer.service import AmpacityMatchScorerService
 from .awg_gauge_lexer.service import AwgGaugeLexerService
+from .batch_procurement import BatchProcurementService
 from .cable_dict_deploy.service import CableDictDeployService
 from .cable_syngraph.contracts import SynonymRule
 from .cable_syngraph.service import SynonymGraphService
@@ -90,6 +91,7 @@ class CableQueryPipeline:
             config=self.config,
         )
         self.deploy.bootstrap_default_edition(DEFAULT_SYNONYM_RULES)
+        self.batch = BatchProcurementService(self, state_dir=self.state_dir)
 
     def _select_candidate_pool(
         self,
@@ -222,6 +224,148 @@ class CableQueryPipeline:
             expected_version=expected_version,
         )
         return receipt.to_dict()
+
+    # ------------------------------------------------------- M8 batch procurement
+    def open_procurement_batch(
+        self,
+        *,
+        items: Sequence[dict[str, Any]],
+        policy: str = "PIN_EDITION",
+        batch_id: str | None = None,
+        pinned_edition_id: str | None = None,
+    ) -> dict[str, Any]:
+        order = self.batch.open_batch(
+            items=items,
+            policy=policy,
+            batch_id=batch_id,
+            pinned_edition_id=pinned_edition_id,
+        )
+        return order.to_dict()
+
+    def process_procurement_batch(self, batch_id: str) -> dict[str, Any]:
+        """Run/resume a batch order; repeated calls continue from the durable cursor."""
+        return self.batch.process_batch(batch_id).to_dict()
+
+    def audit_procurement_batch(
+        self,
+        batch_id: str,
+        *,
+        verify_lineage: bool = True,
+    ) -> dict[str, Any]:
+        """Read back the whole-order edition, cutover boundary, and interception routing."""
+        return self.batch.audit_readback(
+            batch_id, verify_lineage=verify_lineage
+        ).to_dict()
+
+    def list_procurement_batches(self) -> list[dict[str, Any]]:
+        return [order.to_dict() for order in self.batch.list_orders()]
+
+    def run_batch_governance_demo(self) -> dict[str, Any]:
+        """Demonstrate pinned vs cutover batches, resume recovery, and voucher idempotency."""
+        q_path = locate_project_root() / "sample_data" / "procurement_queries.json"
+        with q_path.open("r", encoding="utf-8") as fh:
+            sample = json.load(fh)
+        items = [
+            {
+                "query_id": str(row["query_id"]),
+                "raw_query": str(row["raw_query"]),
+                "required_ampacity_a": float(row.get("required_ampacity_a", 0.0)),
+                "context": str(row.get("context", "")),
+            }
+            for row in sample.get("queries", [])
+        ]
+
+        # Deploy a stricter new flame-retardant red-line edition mid-flight.
+        ver, active = self.deploy.current_state()
+        assert active is not None
+        new_rules = [r.to_dict() for r in DEFAULT_SYNONYM_RULES]
+        receipt = self.deploy_dictionary_edition(
+            edition_id="ed-2027-flame-redline",
+            expected_version=ver,
+            effective_from="2026-12-31T00:00:00Z",
+            effective_to="2027-12-31T00:00:00Z",
+            rules=new_rules,
+            gate_overrides={**self.config.get("gate", {}), "min_calibrated_confidence": 0.6},
+            auto_close_previous=False,
+        )
+        new_edition_id = receipt["edition"]["edition_id"]
+
+        # 1) PIN_EDITION order: every item stays on the opening edition.
+        pinned_order = self.open_procurement_batch(
+            items=items,
+            policy="PIN_EDITION",
+            batch_id="BATCH-DEMO-PIN",
+            pinned_edition_id=active.edition_id,
+        )
+        pinned_done = self.process_procurement_batch(pinned_order["batch_id"])
+        pinned_audit = self.audit_procurement_batch(pinned_order["batch_id"])
+
+        # 2) CUTOVER_EDITION order: system adjudicates the item boundary.
+        cutover_order = self.open_procurement_batch(
+            items=items,
+            policy="CUTOVER_EDITION",
+            batch_id="BATCH-DEMO-CUTOVER",
+            pinned_edition_id=active.edition_id,
+        )
+        cutover_done = self.process_procurement_batch(cutover_order["batch_id"])
+        cutover_audit = self.audit_procurement_batch(cutover_order["batch_id"])
+
+        # 3) Interruption recovery: open an order, process part, then resume.
+        resume_order = self.open_procurement_batch(
+            items=items,
+            policy="PIN_EDITION",
+            batch_id="BATCH-DEMO-RESUME",
+            pinned_edition_id=active.edition_id,
+        )
+        batch_id = resume_order["batch_id"]
+        # Simulate a crash after the first two items by driving the durable cursor directly.
+        self.batch._store.claim_next_pending_index(batch_id)
+        self.batch._store.claim_next_pending_index(batch_id)
+        resumed = self.process_procurement_batch(batch_id)
+        resume_audit = self.audit_procurement_batch(batch_id)
+
+        # 4) Voucher idempotency: reprocessing an already-finished item reuses vouchers.
+        first_vouchers = list(cutover_audit["all_vouchers"])
+        voucher_before = len(first_vouchers)
+        # Re-running a completed order must not create or duplicate any voucher.
+        self.process_procurement_batch(cutover_order["batch_id"])
+        cutover_audit_retry = self.audit_procurement_batch(cutover_order["batch_id"])
+        voucher_after = len(cutover_audit_retry["all_vouchers"])
+
+        return {
+            "mode": "batch_governance_demo",
+            "new_redline_edition": new_edition_id,
+            "pinned_batch": {
+                "batch_id": pinned_done["batch_id"],
+                "distinct_editions": pinned_audit["distinct_editions"],
+                "cutover": pinned_audit["cutover"],
+                "voucher_count": len(pinned_audit["all_vouchers"]),
+                "lineage_valid": pinned_audit["lineage"].get("valid"),
+                "stale_warnings": pinned_audit["lineage"].get("stale_cache_warnings"),
+            },
+            "cutover_batch": {
+                "batch_id": cutover_done["batch_id"],
+                "cutover": cutover_audit["cutover"],
+                "distinct_editions": cutover_audit["distinct_editions"],
+                "item_routing": cutover_audit["item_edition_routing"],
+                "voucher_count": voucher_before,
+                "lineage_valid": cutover_audit["lineage"].get("valid"),
+                "stale_warnings": cutover_audit["lineage"].get("stale_cache_warnings"),
+            },
+            "resume_batch": {
+                "batch_id": resumed["batch_id"],
+                "processed_results": len(resumed["results"]),
+                "status": resumed["status"],
+                "distinct_editions": resume_audit["distinct_editions"],
+                "lineage_valid": resume_audit["lineage"].get("valid"),
+                "stale_warnings": resume_audit["lineage"].get("stale_cache_warnings"),
+            },
+            "voucher_idempotency": {
+                "vouchers_before_retry": voucher_before,
+                "vouchers_after_retry": voucher_after,
+                "no_duplicate_issuance": voucher_before == voucher_after,
+            },
+        }
 
     def run_demo(self) -> dict[str, Any]:
         """Run all standard procurement sample queries and verify trace lineage."""

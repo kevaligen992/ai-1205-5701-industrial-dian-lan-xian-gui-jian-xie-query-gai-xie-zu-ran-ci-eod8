@@ -44,6 +44,17 @@ def build_parser() -> argparse.ArgumentParser:
     rw.add_argument("--query", required=True, help="Raw industrial cable query string")
     rw.add_argument("--ampacity", type=float, default=0.0, help="Required ampacity in Amperes")
 
+    batch = sub.add_parser("batch", help="Open, process, and audit a batch procurement order")
+    batch.add_argument("--input", required=True, help="JSON file with {batch_id?, policy?, items[]}")
+    batch.add_argument(
+        "--policy",
+        default=None,
+        choices=["PIN_EDITION", "CUTOVER_EDITION"],
+        help="Override edition policy from the input file",
+    )
+
+    sub.add_parser("batch-demo", help="Demonstrate pinned vs system-adjudicated cutover batches")
+
     srv = sub.add_parser("serve", help="Start standard-library HTTP API server")
     srv.add_argument("--host", default="0.0.0.0", help="Bind host")
     srv.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -78,10 +89,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_path=args.config,
             )
             return 0
+        if args.command == "batch":
+            payload = _run_with_pipeline(
+                args.state_dir,
+                args.config,
+                lambda p: _run_batch_file(p, args.input, args.policy),
+            )
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "batch-demo":
+            payload = _run_with_pipeline(
+                args.state_dir, args.config, lambda p: p.run_batch_governance_demo()
+            )
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
     except CableGaugeError as exc:
         print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2), file=sys.stderr)
         return 2
     return 1
+
+
+def _run_batch_file(pipe: CableQueryPipeline, input_path: str, policy: str | None) -> dict:
+    from pathlib import Path as _Path
+
+    with _Path(input_path).open("r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    order = pipe.open_procurement_batch(
+        items=list(payload["items"]),
+        policy=policy or str(payload.get("policy", "PIN_EDITION")),
+        batch_id=payload.get("batch_id"),
+        pinned_edition_id=payload.get("pinned_edition_id"),
+    )
+    processed = pipe.process_procurement_batch(order["batch_id"])
+    audit = pipe.audit_procurement_batch(order["batch_id"])
+    return {"order": processed, "audit": audit}
 
 
 if __name__ == "__main__":

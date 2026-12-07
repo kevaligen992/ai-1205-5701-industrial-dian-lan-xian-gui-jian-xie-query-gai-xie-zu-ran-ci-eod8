@@ -63,8 +63,12 @@ class CableTraceJournalService:
     def list_traces(self, limit: int = 50) -> list[TraceRecord]:
         return self._store.list_records(limit=limit)
 
-    def verify_lineage(self) -> LineageVerificationReport:
-        return self._store.verify_chain()
+    def verify_lineage(
+        self,
+        authorized_bindings: dict[str, str] | None = None,
+    ) -> LineageVerificationReport:
+        """Verify hash chain; batch-pinned item traces are exempt from active-edition drift."""
+        return self._store.verify_chain(authorized_bindings=authorized_bindings)
 
     def assert_fresh(self, expected_fingerprint: str, actual_fingerprint: str) -> None:
         self._store.assert_fresh_fingerprint(

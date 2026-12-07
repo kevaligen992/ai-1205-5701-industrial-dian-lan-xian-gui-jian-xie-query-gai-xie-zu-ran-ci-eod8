@@ -177,7 +177,17 @@ class JournalStore:
             for r in rows
         ]
 
-    def verify_chain(self) -> LineageVerificationReport:
+    def verify_chain(self, authorized_bindings: dict[str, str] | None = None) -> LineageVerificationReport:
+        """Verify hash-chain continuity and cache-key consistency.
+
+        ``authorized_bindings`` maps ``trace_id -> "edition_id:config_hash"`` for
+        batch-procurement items that were deliberately bound to a pinned/cutover
+        edition.  A query trace whose edition differs from the globally active one
+        is only flagged as stale drift when it is *not* covered by such an
+        authorization; legitimate pinned-order reads after ledger recovery must
+        never be misjudged as expiration drift.
+        """
+        authorized = authorized_bindings or {}
         records = self.list_records(limit=10000)
         broken: list[str] = []
         stale_warnings: list[str] = []
@@ -206,8 +216,17 @@ class JournalStore:
             if rec.event_type in {"DICT_DEPLOY", "DICT_ROLLBACK"}:
                 active_edition = rec.edition_id
                 active_hash = rec.config_hash
-            elif rec.event_type == "QUERY_REWRITE" and active_edition is not None:
-                if rec.edition_id != active_edition or rec.config_hash != active_hash:
+            elif rec.event_type in {"QUERY_REWRITE", "BATCH_ITEM_REWRITE"} and active_edition is not None:
+                authorized_signature = authorized.get(rec.trace_id)
+                actual_signature = f"{rec.edition_id}:{rec.config_hash}"
+                if authorized_signature is not None:
+                    # Batch item: only drift relative to its own adjudicated binding is stale.
+                    if authorized_signature != actual_signature:
+                        stale_warnings.append(
+                            f"trace={rec.trace_id}:used=({rec.edition_id},{rec.config_hash})"
+                            f"!=authorized=({authorized_signature})"
+                        )
+                elif rec.edition_id != active_edition or rec.config_hash != active_hash:
                     stale_warnings.append(
                         f"trace={rec.trace_id}:used=({rec.edition_id},{rec.config_hash})!=active=({active_edition},{active_hash})"
                     )

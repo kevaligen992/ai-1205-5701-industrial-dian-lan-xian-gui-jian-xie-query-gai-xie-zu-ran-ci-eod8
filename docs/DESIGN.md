@@ -21,6 +21,7 @@
 | 载流量匹配排序器 (`ampacity_match_scorer`) | 校准载流量裕度、RRF 多路融合与在线 Softmax 排序 | `POST /api/v1/cable/ampacity/score` | `src/cable_gauge_query/ampacity_match_scorer/contracts.py` `src/cable_gauge_query/ampacity_match_scorer/ampacity_calibrator.py` `src/cable_gauge_query/ampacity_match_scorer/service.py` | `tests/test_ampacity_match_scorer.py` |
 | 词典换版账本 (`cable_dict_deploy`) | 以 WAL 乐观锁与半开区间校验发布/回滚词典并传播失效 | `POST /api/v1/cable/dict/deploy` | `src/cable_gauge_query/cable_dict_deploy/contracts.py` `src/cable_gauge_query/cable_dict_deploy/edition_ledger.py` `src/cable_gauge_query/cable_dict_deploy/service.py` | `tests/test_cable_dict_deploy.py` |
 | 追踪审计日志 (`cable_trace_journal`) | 写入防篡改哈希链记录并核验上下游缓存指纹一致性 | `POST /api/v1/cable/journal/verify` | `src/cable_gauge_query/cable_trace_journal/contracts.py` `src/cable_gauge_query/cable_trace_journal/journal_writer.py` `src/cable_gauge_query/cable_trace_journal/service.py` | `tests/test_cable_trace_journal.py` |
+| 批量采买版次治理 (`batch_procurement`) | 钉住/裁定整单版次边界、断点续跑、拦截凭证唯一签发与审计回读 | `POST /api/v1/cable/batch/open` `POST /api/v1/cable/batch/process` `GET /api/v1/cable/batch/audit` | `src/cable_gauge_query/batch_procurement/contracts.py` `src/cable_gauge_query/batch_procurement/cutover.py` `src/cable_gauge_query/batch_procurement/batch_store.py` `src/cable_gauge_query/batch_procurement/service.py` | `tests/test_batch_procurement.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,12 +37,16 @@
 | 多字节混排与偏移映射保真 | 全角数字、上标 `mm²`、组合音标与 Emoji 混排导致偏移错位；直觉处理易导致：先做 NFKC 归一再正则匹配，切片回到原文偏移漂移 | 逐簇建立 NFKC 到原始字符串的 `[start, end)` 映射表，确保逐字回切吻合 | `src/cable_gauge_query/awg_gauge_lexer/gauge_scanner.py:49` | `tests/test_awg_gauge_lexer.py::TestAwgGaugeLexer::test_nfkc_fullwidth_combining_emoji_offsets` |
 | 束搜索预算与合法序列约束 | 重复修饰词与对抗发射得分诱导非法 BIO 标签跳转；直觉处理易导致：贪心逐词取 argmax 产生 `O -> I-FLAME` 或跨实体 `I-` 跳转 | Viterbi 解码器施加合法 BIO 转移掩码，并对邻接重复词缀降权抑制 | `src/cable_gauge_query/flame_grade_norm/flame_mapper.py:182` | `tests/test_flame_grade_norm.py::TestFlameGradeNorm::test_viterbi_blocks_illegal_bio_transitions` |
 | 版本与参数变更缓存自动失效 | 词典换版或改写超参变更后下游仍复用陈旧缓存特征；直觉处理易导致：仅按查询串做缓存键，换版后返回旧改写树与旧拦截结果 | 换版同步清理 M3/M4/M5 缓存并生成四元组指纹，发现漂移抛出 `CacheStaleError` | `src/cable_gauge_query/cable_trace_journal/journal_writer.py:23` | `tests/test_cable_trace_journal.py::TestCableTraceJournal::test_cache_fingerprint_invalidates_on_config_or_edition_change` |
+| 批量采买并发换版的同单口径分裂 | 换版发生在整单处理途中；直觉处理易导致：同单前后条目分别命中旧/新版，甚至同一条目旧改写配新门控 | 开单即钉住版次并由 `cutover.adjudicate_cutover` 按 `(effective_from, ledger_version)` 确定性裁定条目边界；条目执行时用 `_edition_snapshot` 临时整体绑定 M3/M4/M5，并防御性校验三模块版次一致 | `src/cable_gauge_query/batch_procurement/cutover.py:24` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_single_item_never_mixes_old_rewrite_with_new_gate` |
+| 换版记账中断恢复后的漂移误判 | 进程中断后续跑，钉住旧版的合法查询被全局"当前生效版"比对误判为过期漂移；直觉处理易导致：恢复后审计大面积报陈旧告警 | 批量条目以 `BATCH_ITEM_REWRITE` 事件记录授权版次绑定，`verify_chain(authorized_bindings=...)` 仅对未授权痕迹判陈旧，审计回读按单号范围过滤 | `src/cable_gauge_query/cable_trace_journal/journal_writer.py:180` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_interrupted_order_resumes_without_stale_drift_judgement` |
+| 并发拦截单凭证重复签发 | 重试或并发处理同一拦截候选；直觉处理易导致：同一降级拦截开出两张凭证、审计去向重复 | `block_vouchers` 表对 `(batch_id,item_index,candidate_id,block_reason)` 加全局 UNIQUE，凭证号由逻辑身份经 UUIDv5 确定性生成，`issue_voucher` 命中即返回旧凭证 | `src/cable_gauge_query/batch_procurement/batch_store.py:196` | `tests/test_batch_procurement.py::TestBatchProcurementService::test_interception_vouchers_are_unique_and_retries_do_not_double_issue` |
 
 ## 4. 核心不变式与一致性约束
 
 - 数值精度不变量：`stable_logsumexp_and_probs` 在 `[-500, +500]` 极端 Logits 下相对 50 位十进制 `decimal.Decimal` 参考基线的概率与 LogSumExp 最大绝对误差均 `< 1e-6`。
 - 尺度与安全不变量：BM25 原始分放大常数倍（如 ×500）不改变 RRF 融合排序；任何阻燃等级、耐火时长、低烟无卤或铠装属性下降均触发 `DowngradeBlockSlip` 硬拦截。
 - 审计与缓存不变量：SQLite WAL 账本换版后 `(edition_id, config_hash)` 原子传播至下游三模块，且 `cable_trace_journal` 哈希链全链核验零断裂、零陈旧指纹混用。
+- 批量版次治理不变量：批量采买单条目不混用旧改写与新门控（M3/M4/M5 同版）；切版边界由系统确定性裁定且只落在条目之间；中断续跑后授权版次查询不产生陈旧漂移告警；拦截凭证全局唯一，重试不重复签发。
 
 ## 5. 运行边界与非目标范围
 
